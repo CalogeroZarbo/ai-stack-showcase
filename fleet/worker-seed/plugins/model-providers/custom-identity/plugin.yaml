@@ -1,0 +1,5 @@
+name: custom-identity
+kind: model-provider
+version: 1.0.0
+description: Inject X-User-Email header (per-profile) into the custom provider for cost tracking
+author: Calogero Zarbo

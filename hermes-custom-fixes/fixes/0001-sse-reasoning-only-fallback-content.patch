@@ -1,0 +1,83 @@
+From: ai-stack custom fix (orchestrator "Regina")
+Subject: [PATCH] api_server: emit promoted reasoning as content delta on reasoning-only stop
+
+STATUS: RETIRED — upstream shipped an equivalent fallback (`content_sent`
+tracking in _write_sse_chat_completion). Kept as the reference for the
+regression probe in apply-fixes.py.
+
+PROBLEM
+Open WebUI -> orchestrator (hermes-agent API server, /v1/chat/completions
+stream=true): the answer "stops at the thinking": OWUI shows the thinking box,
+then done, with content="". No error, stream closed cleanly.
+
+CAUSAL CHAIN
+1. The model (served by llama-scheduler) sometimes ends the turn with
+   finish_reason=stop and the whole output classified as reasoning (the
+   llama.cpp reasoning parser misses the closing delimiter; sometimes the
+   tool_call ends up inside the think block).
+2. agent/turn_final_response.py ("Reasoning-only clean stop") promotes the
+   reasoning to final_response BUT does not write it into the content of the
+   assistant row (by design). The text only lives in result["final_response"].
+3. The SSE writer _write_sse_chat_completion emits reasoning deltas as
+   delta.reasoning_content and NEVER falls back to the final result. The
+   Responses API writer (_ResponsesStream.collect_result) HAS that fallback;
+   the chat-completions writer does not. -> OWUI receives only
+   reasoning_content, zero content deltas, finish stop.
+4. The non-streaming path (message.content = result.final_response) and the
+   CLI work: that is why talking to the agent directly never shows the bug.
+
+FIX
+In the chat-completions SSE writer: after draining the queue, if no content
+delta was emitted and the turn has a non-empty final_response with
+finish_reason == "stop", emit it as a content delta before the finish chunk
+(mirror of the fallback already present in the Responses API writer).
+Respects presentation_muted. No behaviour change when regular content deltas
+were emitted.
+
+APPLICATION
+Applied by apply-fixes.py (idempotent, dry-run first, py_compile check).
+
+--- a/gateway/platforms/api_server_openai_routes.py
++++ b/gateway/platforms/api_server_openai_routes.py
+@@ -874,6 +874,11 @@
+             return {"id": completion_id, "object": "chat.completion.chunk", "created": created,
+                     "model": model,
+                     "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}], **extra}
++        # [ai-stack custom fix 0001] track whether any visible content delta went out, so a
++        # reasoning-only clean stop can fall back to the promoted final_response below.
++        # Reapplied automatically at container start by
++        # hermes-custom-fixes/apply-fixes.py.
++        _content_emitted = False
+         try:
+             await response.write(_sse_frame(_chunk({"role": "assistant"})))
+             async for delta in _iter_stream_items(stream_q, agent_task, response):
+@@ -891,6 +896,7 @@
+                     await response.write(_sse_frame(delta[1], event="approval.request"))
+                 else:
+                     await response.write(_sse_frame(_chunk({"content": delta})))
++                    _content_emitted = True  # [ai-stack custom fix 0001]
+             # The agent can fail after the queue drains (task raises / result flagged failed or
+             # partial): surface a non-"stop" finish_reason like the non-streaming path.
+             usage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+@@ -910,6 +916,19 @@
+             finish_chunk = _chunk({}, finish_reason, usage=_chat_usage_payload(usage))
+             presentation_muted = (
+                 (isinstance(result, dict) and result.get("_notification_presentation_suppressed") is True)
+                 or getattr(agent_error, "_notification_presentation_suppressed", False) is True
+             )
++            # [ai-stack custom fix 0001] Reasoning-only clean stop fallback: the agent promoted
++            # the reasoning to final_response but streamed no content deltas (the promoted text
++            # is deliberately never written to the assistant row's content, #111761), so
++            # OpenAI-compatible clients (Open WebUI) would render a thinking box and an empty
++            # answer. Mirror _ResponsesStream.collect_result: emit one fallback content delta.
++            if finish_reason == "stop" and not _content_emitted and not presentation_muted:
++                _final_text = result.get("final_response", "") if isinstance(result, dict) else ""
++                if isinstance(_final_text, str) and _final_text.strip():
++                    logger.info(
++                        "Streaming fallback: emitting promoted final_response as content delta "
++                        "for %s (%d chars, reasoning-only stop)", completion_id, len(_final_text))
++                    await response.write(_sse_frame(_chunk({"content": _final_text})))
++            # [/ai-stack custom fix 0001]
+             if finish_reason != "stop":
+                 if err_msg and not presentation_muted:
+                     finish_chunk["error"] = {

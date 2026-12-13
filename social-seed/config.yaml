@@ -1,0 +1,30 @@
+# hermes-social — public Telegram twin
+# Chat-only Regina: same model, NO terminal/file/browser/delegation/skills.
+model:
+  provider: custom
+  base_url: http://llama-scheduler:8083/v1
+  api_key: local
+  default: flash-next
+  context_length: 262144
+approvals:
+  mode: 'off'
+memory:
+  memory_char_limit: 4400
+  user_char_limit: 2750
+platforms:
+  telegram:
+    enabled: true
+    # Corrected 09/10 after reading gateway source: [SILENT] on human messages
+    # is rejected by the gateway (visible warning). Native design instead:
+    # she OBSERVES every group message as context (zero inference cost when
+    # not addressed) and answers when named — plain word "regina" or @mention.
+    require_mention: true
+    observe_unmentioned_group_messages: true
+    group_allowed_chats: ['<telegram-group-chat-id>']
+    mention_patterns: ["regina"]
+    guest_mode: true
+platform_toolsets:
+  telegram: [web, vision, memory, todo, session_search]
+agent:
+  disabled_toolsets: [terminal, code_execution, browser, file, skills, cronjob, delegation, computer_use, kanban]
+_config_version: 46

@@ -1,0 +1,29 @@
+# secrets
+.env
+searxng/.env
+searxng/core-config/settings.yml*
+.agent-credentials.json
+fleet/worker-seed/credentials.json
+
+# runtime state
+fleet/kanban/
+logs/
+data/
+memory-sync/.last_dream
+memory-sync/.last_hotdream
+memory-sync/audit/
+memory-sync/usage/
+memory-sync/forget/
+memory-sync/supersede/
+orchestrator/alerts.log
+llama-scheduler/basalt-cache/
+
+# generated build context (agentmemory/fetch-and-patch.sh)
+agentmemory/src/
+# generated patched modules (hermes-custom-fixes/apply-fixes.py)
+hermes-custom-fixes/*.patched.py
+hermes-custom-fixes/*.orig.py
+
+__pycache__/
+*.log
+*.bak

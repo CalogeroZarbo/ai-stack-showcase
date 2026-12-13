@@ -1,0 +1,477 @@
+name: ai-stack
+
+# Curated snapshot of the production compose file. Host-specific paths come
+# from .env (see .env.example). Every published port is bound to loopback:
+# remote access goes through a TLS reverse proxy on a private overlay network,
+# which is site-specific and not part of this repository.
+
+services:
+
+  # ─────────────────────────── inference ───────────────────────────
+
+  # Single entry point for every LLM call in the stack. Routes each request to
+  # the backend that serves the model (llama.cpp router or the MoE engines),
+  # loads on demand, converts tool calls, tracks cost per caller identity.
+  # Code: ../llama-scheduler (bind-mounted). config.yaml / models.ini are read
+  # at startup: apply changes with `up -d --force-recreate`, not `restart`.
+  llama-scheduler:
+    build:
+      context: ../llama-scheduler
+      dockerfile: Dockerfile
+    image: ai-stack-llama-scheduler:latest
+    container_name: llama-scheduler
+    restart: unless-stopped
+    command: ${LLAMA_SCHEDULER_ARGS:-}
+    # The MoE engine pins its embedding model via mlock when VRAM is full;
+    # Docker's default memlock (8 MiB) and missing CAP_IPC_LOCK killed the spawn.
+    ulimits:
+      memlock: { soft: -1, hard: -1 }
+    cap_add: [IPC_LOCK]
+    environment:
+      # Blackwell (sm_120): the CUDA-graph path can wedge a GPU command channel
+      # under sustained concurrent load (GPU idle, no tokens, process asleep).
+      # Env workaround, inherited by every child llama-server process.
+      - GGML_CUDA_DISABLE_GRAPHS=1
+    ports:
+      - "127.0.0.1:8083:8083"
+    deploy:
+      resources:
+        reservations:
+          # Maps to cgroup v2 memory.low: a SOFT floor that tells page reclaim
+          # to evict other cgroups first. The loaded MoE model lives in RAM as
+          # anonymous pages; unprotected, the kernel swapped them out under
+          # pressure (= inference latency spikes). Size it just above the
+          # resident model.
+          memory: 64g
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    volumes:
+      - ../llama-scheduler:/app
+      - ${MODELS_DIR}:/models
+      - ${LLAMA_CPP_DIR}:/opt/llama.cpp:ro
+      # MoE engines: the engine directory is a symlink tree (engine -> versions/<sha>);
+      # switching or rolling back an engine = re-point the symlink + restart.
+      - ${STRATA_DIR}:/opt/strata
+      - ${BASALT_DIR}:/opt/basalt
+      # Persist the engine cache dir: it holds engine.log, the crash forensics.
+      - ../llama-scheduler/basalt-cache:/root/.cache/basalt
+      # Cost data written here is read by the Open WebUI side.
+      - open-webui:/openwebui-data:rw
+    networks:
+      - ai_stack_net
+      - social_net   # the public twin reaches the LLM and nothing else
+      - worker_net   # vertical workers reach the LLM
+
+  # OpenAI-compatible /v1/embeddings, CPU-only on purpose: routed through the
+  # scheduler (models_max: 1) every embed request would evict the main model.
+  embedding-server:
+    image: ai-stack-llama-scheduler:latest
+    container_name: embedding-server
+    restart: unless-stopped
+    entrypoint: ["/opt/llama.cpp/build/bin/llama-server"]
+    command:
+      - --model
+      - /models/Qwen3-Embedding-0.6B-Q8_0.gguf
+      - --embeddings
+      - --device
+      - none
+      - -ngl
+      - "0"
+      - --ctx-size
+      - "16384"
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8087"
+    volumes:
+      - ${MODELS_DIR}:/models:ro
+      - ${LLAMA_CPP_DIR}:/opt/llama.cpp:ro
+    networks:
+      - ai_stack_net
+
+  # ─────────────────────────── memory ───────────────────────────
+
+  # Shared cross-agent memory (episodic / procedural / semantic). Upstream
+  # agentmemory built from a pinned tag + local patches: run
+  # ./agentmemory/fetch-and-patch.sh first (see agentmemory/README.md).
+  agentmemory:
+    build:
+      context: ./agentmemory/src
+      dockerfile: deploy/Dockerfile.legacy-builder
+    image: ai-stack-agentmemory:0.9.33-id1
+    container_name: agentmemory
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3111:3111"  # API (Bearer AGENTMEMORY_SECRET)
+      - "127.0.0.1:3113:3113"  # viewer
+    environment:
+      USER_ID: "${AGENTMEMORY_USER_ID:-owner}"
+      TEAM_ID: "${AGENTMEMORY_TEAM_ID:-ai-stack}"
+      TEAM_MODE: "${AGENTMEMORY_TEAM_MODE:-private}"
+      AGENTMEMORY_VIEWER_HOST: "0.0.0.0"   # inside the container; host side is loopback-only
+      AGENTMEMORY_SECRET: "${AGENTMEMORY_SECRET}"
+      # Identity tag sent to llama-scheduler (local patch) for cost attribution.
+      AGENTMEMORY_IDENTITY_EMAIL: "agentmemory@agents.invalid"
+      VIEWER_ALLOWED_HOSTS: "localhost:3113,127.0.0.1:3113"
+      # LLM features (compression, summaries, graph extraction, consolidation)
+      # run on the local scheduler. Must stay aligned with the fleet model:
+      # pointing it at a different model would evict the main one.
+      AGENTMEMORY_LLM_PROVIDER: "openai"
+      OPENAI_BASE_URL: "http://llama-scheduler:8083/v1"
+      OPENAI_API_KEY: "local"
+      OPENAI_MODEL: "flash-next"
+      OPENAI_REASONING_EFFORT: "none"
+      # Semantic search on the dedicated CPU embedding server.
+      EMBEDDING_PROVIDER: "openai"
+      OPENAI_EMBEDDING_BASE_URL: "http://embedding-server:8087/v1"
+      OPENAI_EMBEDDING_MODEL: "Qwen3-Embedding-0.6B"
+      OPENAI_EMBEDDING_DIMENSIONS: "1024"
+      # Background jobs share one GPU queue with interactive traffic: generous
+      # timeouts (still under the 1800 s watchdog) and low fan-out, so memory
+      # jobs are a polite client instead of tripping the scheduler's
+      # in-flight cap during saturation.
+      AGENTMEMORY_LLM_TIMEOUT_MS: "1500000"
+      AGENTMEMORY_SUMMARY_TIMEOUT_MS: "900000"
+      SUMMARIZE_CHUNK_CONCURRENCY: "2"
+      AGENTMEMORY_VECTOR_BACKFILL: "all"
+      AGENTMEMORY_VECTOR_BACKFILL_MAX: "5000"
+      GRAPH_EXTRACTION_ENABLED: "true"
+      # Native consolidation was OFF while it only deduplicated exact matches
+      # (paraphrases piled up as new facts). Re-enabled after a sandbox run on
+      # the new runtime merged 103 summaries into 11 facts with zero near-dups.
+      # The dream cycle (memory-sync/) consolidates a different tier.
+      CONSOLIDATION_ENABLED: "true"
+      AGENTMEMORY_AUTO_COMPRESS: "true"
+      MAX_OBS_PER_SESSION: "0"
+    volumes:
+      # Offline worker manifest: state/http workers load from binaries seeded
+      # in the kv volume instead of a remote registry at every boot.
+      - ./agentmemory/runtime/worker-compose.offline.yaml:/opt/agentmemory/worker-compose.yaml:ro
+      - agentmemory-data:/root/.agentmemory
+      # The engine KV store lives in /data. Without this volume a
+      # force-recreate wipes every memory (it happened once; recovered from Neo4j).
+      - agentmemory-kv:/data
+    networks:
+      - ai_stack_net
+      - worker_net   # workers write their learnings to the shared layer
+
+  # Structural layer of the memory: Memory/Entity nodes, MENTIONS/RELATED edges.
+  # Single writer: memory-sync/sync.py. Store migration is forward-only:
+  # dump before any version bump.
+  neo4j:
+    image: neo4j:2026.10.2
+    container_name: neo4j
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:7687:7687"  # bolt
+      - "127.0.0.1:7474:7474"  # browser
+    environment:
+      NEO4J_AUTH: "${NEO4J_USERNAME:-neo4j}/${NEO4J_PASSWORD}"
+      NEO4J_PLUGINS: '["apoc","graph-data-science"]'
+      # Explicit caps: recent Neo4j reserves its whole configured page cache
+      # at boot. Never leave the defaults on a host whose RAM is mostly
+      # reserved by the model.
+      NEO4J_server_memory_heap_max__size: "1G"
+      NEO4J_server_memory_pagecache_size: "2G"
+    volumes:
+      - neo4j-data:/data
+      - neo4j-logs:/logs
+      - ./neo4j/init:/docker-entrypoint-initdb.d:ro
+    networks:
+      - ai_stack_net
+
+  # ─────────────────────────── agent fleet ───────────────────────────
+  # Three containers, one image, three trust levels:
+  #   orchestrator  — control plane: docker socket, broad file access
+  #   vertical-worker — one project dir + the shared kanban board, nothing else
+  #   hermes-social — public chat twin: its own volume, reaches only the LLM
+  # All three egress through the squid proxy (default-deny whitelist).
+
+  hermes-agent-core:
+    image: nousresearch/hermes-agent:v0.23.4  # pinned; the 3 agent services bump together
+    container_name: hermes-agent-core
+    command: gateway run
+    restart: unless-stopped
+    environment:
+      - HERMES_UID=${HOST_UID:-1000}
+      - HERMES_GID=${HOST_GID:-1000}
+      # OpenAI-compatible API server consumed by Open WebUI. Under multiplexed
+      # profiles the key is a PROFILE-SCOPED secret read from the profile's
+      # .env in the volume — this env var alone is not enough
+      # (hermes-custom-fixes/README.md, "Upgrade trap").
+      - API_SERVER_ENABLED=true
+      - API_SERVER_KEY=${HERMES_API_KEY}
+      - API_SERVER_HOST=0.0.0.0   # in-network only, no host port
+      - GATEWAY_ALLOW_ALL_USERS=true   # gated by the bearer key above
+      - AGENTMEMORY_SECRET=${AGENTMEMORY_SECRET}
+      # Shared fleet board: a host dir bind-mounted at the SAME path into the
+      # orchestrator and every worker. That bind is the whole cross-container
+      # kanban.
+      - HERMES_KANBAN_DB=${AI_STACK_DIR}/fleet/kanban/kanban.db
+      - HERMES_WRITE_SAFE_ROOT=${HOST_HOME}
+      # Egress via squid. NO_PROXY keeps internal traffic direct: if you ever
+      # see gateway/LLM latency or 503s from squid, this list is the suspect.
+      - HTTP_PROXY=http://egress-proxy:3128
+      - HTTPS_PROXY=http://egress-proxy:3128
+      - http_proxy=http://egress-proxy:3128
+      - https_proxy=http://egress-proxy:3128
+      - NO_PROXY=localhost,127.0.0.1,::1,egress-proxy,llama-scheduler,agentmemory,neo4j,open-webui,embedding-server,searxng-core,docling,vane,host.docker.internal
+      - no_proxy=localhost,127.0.0.1,::1,egress-proxy,llama-scheduler,agentmemory,neo4j,open-webui,embedding-server,searxng-core,docling,vane,host.docker.internal
+      # Keep the image PATH intact (/usr/sbin is needed by the boot hook that
+      # remaps the uid); only prepend the agent's ~/.local/bin.
+      - PATH=/opt/data/home/.local/bin:/opt/hermes/bin:/opt/hermes/.venv/bin:/opt/data/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+    volumes:
+      - hermes-home:/opt/data
+      # [custom fix 0002] version-coupled patched module — generate it with
+      # hermes-custom-fixes/apply-fixes.py (README preflight), then enable:
+      # - ./hermes-custom-fixes/api_server_openai_routes.v0.23.4.patched.py:/opt/hermes/gateway/platforms/api_server_openai_routes.py:ro
+      # The orchestrator works on any project in the host home (same path).
+      - ${HOST_HOME}:${HOST_HOME}:rw
+      # Container logs, read-only: diagnose other services without exec rights.
+      - ${DOCKER_CONTAINERS_DIR}:${DOCKER_CONTAINERS_DIR}:ro
+      # Docker socket (rw): self-healing (inspect/restart/recreate). Deliberate
+      # for a single-owner home lab — the agent contract (AGENTS.md at the
+      # projects root) forbids mounting the host root or touching anything
+      # outside the home dir. Everything is recreatable from compose + code.
+      - /var/run/docker.sock:/var/run/docker.sock:rw
+      - ${MODELS_DIR}:/models:rw
+    shm_size: 1g   # browser tools
+    deploy:
+      resources:
+        reservations:
+          devices:   # nvidia-smi for GPU wedge diagnosis
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    networks:
+      - ai_stack_net
+      - worker_net        # control plane for the workers
+      - agent_egress_net
+    extra_hosts:
+      - "metadata.google.internal:0.0.0.0"
+    depends_on:
+      - llama-scheduler
+
+  # Containerized vertical worker — the first worker behind a real trust
+  # boundary (it browses external sites and operates a production system).
+  #   - own volume (own HERMES_HOME: profile, memory, skills, SCOPED credentials)
+  #   - NO docker socket, NO home mount, NO models, NO GPU
+  #   - mounts: ONLY its project dir + the shared board + the two memory hooks
+  #   - networks: ONLY worker_net {worker, llama-scheduler, agentmemory,
+  #     orchestrator} — neo4j / open-webui are unreachable by construction
+  #   - its embedded dispatcher claims ONLY cards for its own profile
+  # Onboarding: fleet/bootstrap-worker.sh
+  vertical-worker:
+    image: nousresearch/hermes-agent:v0.23.4
+    container_name: vertical-worker
+    command: gateway run
+    restart: unless-stopped
+    environment:
+      - HERMES_UID=${HOST_UID:-1000}
+      - HERMES_GID=${HOST_GID:-1000}
+      - HERMES_KANBAN_DB=${AI_STACK_DIR}/fleet/kanban/kanban.db
+      - AGENTMEMORY_SECRET=${AGENTMEMORY_SECRET}
+      - AMR_LOG_DIR=/opt/data/logs
+      - AMR_STATE_DIR=/opt/data/cache/agentmemory-recall
+      - API_SERVER_ENABLED=true
+      - API_SERVER_KEY=${VERTICAL_WORKER_API_KEY}   # control surface for the orchestrator, never published
+      - API_SERVER_HOST=0.0.0.0
+      - GATEWAY_ALLOW_ALL_USERS=true
+      - HTTP_PROXY=http://egress-proxy:3128
+      - HTTPS_PROXY=http://egress-proxy:3128
+      - http_proxy=http://egress-proxy:3128
+      - https_proxy=http://egress-proxy:3128
+      - NO_PROXY=localhost,127.0.0.1,::1,egress-proxy,llama-scheduler,agentmemory,hermes-agent-core
+      - no_proxy=localhost,127.0.0.1,::1,egress-proxy,llama-scheduler,agentmemory,hermes-agent-core
+      - PATH=/opt/data/home/.local/bin:/opt/hermes/bin:/opt/hermes/.venv/bin:/opt/data/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+    volumes:
+      - worker-home:/opt/data
+      # The whole least-privilege contract, enforced at the OS level:
+      - ${VERTICAL_PROJECT_DIR}:${VERTICAL_PROJECT_DIR}:rw
+      - ${AI_STACK_DIR}/fleet/kanban:${AI_STACK_DIR}/fleet/kanban:rw
+      # memory hooks (capture + per-turn recall): implementation kept private
+      - ${AI_STACK_DIR}/scripts/agentmemory-trace.py:${AI_STACK_DIR}/scripts/agentmemory-trace.py:ro
+      - ${AI_STACK_DIR}/scripts/agentmemory-recall.py:${AI_STACK_DIR}/scripts/agentmemory-recall.py:ro
+    shm_size: 1g
+    networks:
+      - worker_net
+      - agent_egress_net
+    extra_hosts:
+      - "metadata.google.internal:0.0.0.0"
+    depends_on:
+      - llama-scheduler
+
+  # Public-facing chat twin (Telegram). Same image, hard isolation:
+  #   - own volume, NO docker socket, NO host mounts, NO GPU, NO API server
+  #   - chat-only toolset (social-seed/config.yaml), allowlist-only authz
+  #   - networks: social_net (llama-scheduler only) + the egress proxy
+  hermes-social:
+    image: nousresearch/hermes-agent:v0.23.4
+    container_name: hermes-social
+    command: gateway run
+    restart: unless-stopped
+    environment:
+      - HERMES_UID=${HOST_UID:-1000}
+      - HERMES_GID=${HOST_GID:-1000}
+      # No API_SERVER_*, no GATEWAY_ALLOW_ALL_USERS: default-deny.
+      - TELEGRAM_ALLOWED_USERS=${TELEGRAM_ALLOWED_USERS}
+      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN}
+      - HTTP_PROXY=http://egress-proxy:3128
+      - HTTPS_PROXY=http://egress-proxy:3128
+      - http_proxy=http://egress-proxy:3128
+      - https_proxy=http://egress-proxy:3128
+      - NO_PROXY=localhost,127.0.0.1,::1,egress-proxy,llama-scheduler
+      - no_proxy=localhost,127.0.0.1,::1,egress-proxy,llama-scheduler
+      - PATH=/opt/data/home/.local/bin:/opt/hermes/bin:/opt/hermes/.venv/bin:/opt/data/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+    volumes:
+      - hermes-social-home:/opt/data   # ONLY its own home. This is the whole isolation.
+    networks:
+      - social_net
+      - agent_egress_net
+    extra_hosts:
+      - "metadata.google.internal:0.0.0.0"
+    depends_on:
+      - llama-scheduler
+
+  # Single egress point for the agents. Rolled out in observation mode
+  # (allow-all + access log) to inventory real traffic, then flipped to a
+  # default-deny whitelist: security/egress/agent-egress.conf.
+  egress-proxy:
+    image: ubuntu/squid:6.13-25.04_edge
+    container_name: egress-proxy
+    restart: unless-stopped
+    volumes:
+      - ./security/egress/agent-egress.conf:/etc/squid/conf.d/agent-egress.conf:ro
+      - ./logs/squid:/var/log/squid
+    networks:
+      - agent_egress_net
+      - ai_stack_net
+
+  # ─────────────────────────── user-facing tools ───────────────────────────
+
+  # Chat UI. Talks to llama-scheduler directly and to the orchestrator's
+  # OpenAI-compatible API (per-user identity header feeds cost tracking).
+  open-webui:
+    image: ghcr.io/open-webui/open-webui:v0.13.5
+    container_name: open-webui
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3000:3000"
+    environment:
+      - PORT=3000
+      - WEBUI_SECRET_KEY=${WEBUI_SECRET_KEY}
+      - AIOHTTP_CLIENT_TIMEOUT=21600
+      - AIOHTTP_CLIENT_TIMEOUT_TOTAL=21600
+      - AIOHTTP_CLIENT_TIMEOUT_CONNECT=300
+      - CHAT_RESPONSE_MAX_TOOL_CALL_ITERATIONS=256   # one local GPU queue: cap agent loops
+    volumes:
+      - open-webui:/app/backend/data
+    depends_on:
+      - llama-scheduler
+      - searxng-core
+      - docling
+    networks:
+      - ai_stack_net
+
+  searxng-core:
+    image: docker.io/searxng/searxng:${SEARXNG_VERSION:-latest}
+    container_name: searxng-core
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:8080"
+    env_file: ./searxng/.env
+    volumes:
+      - ./searxng/core-config/:/etc/searxng/:Z
+      - searxng-core-data:/var/cache/searxng/
+    networks:
+      - ai_stack_net
+
+  # AI search frontend: SearXNG results + LLM summarisation on the scheduler.
+  vane:
+    image: itzcrazykns1337/vane:slim-latest
+    container_name: vane
+    restart: unless-stopped
+    environment:
+      - HOSTNAME=0.0.0.0
+      - SEARXNG_API_URL=http://searxng-core:8080
+      - OPENAI_API_KEY=local
+      - OPENAI_BASE_URL=http://llama-scheduler:8083/v1
+    volumes:
+      - vane-data:/home/vane/data
+    depends_on:
+      - searxng-core
+    networks:
+      - ai_stack_net
+
+  docling:
+    image: quay.io/docling-project/docling-serve:v1.40.0
+    container_name: docling-server
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:5001:5001"
+    networks:
+      - ai_stack_net
+
+  # ─────────────────────────── observability ───────────────────────────
+
+  # Hardware + usage sampling (NVML for both GPUs, CPU, RAM, swap, disk IO)
+  # every 10 s into SQLite with in-process downsampling. No network at all:
+  # attack surface zero. See metrics/README.md.
+  metrics-collector:
+    build:
+      context: ./metrics
+    container_name: metrics-collector
+    restart: unless-stopped
+    network_mode: none
+    environment:
+      - METRICS_INTERVAL_S=10
+      - METRICS_DB=/data/metrics.sqlite
+    volumes:
+      - ./data:/data
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+volumes:
+  open-webui:
+  searxng-core-data:
+  vane-data:
+  neo4j-data:
+  neo4j-logs:
+  hermes-social-home:
+  # Declared external on purpose: `docker compose down -v` cannot destroy the
+  # memory layer or the agents' homes. Create them once:
+  #   docker volume create ai-stack_agentmemory-data   (same for the others)
+  hermes-home:
+    external: true
+    name: ai-stack_hermes-home
+  worker-home:
+    external: true
+    name: ai-stack_worker-home
+  agentmemory-data:
+    external: true
+    name: ai-stack_agentmemory-data
+  agentmemory-kv:
+    external: true
+    name: ai-stack_agentmemory-kv
+
+networks:
+  # Core services. Service names are hostnames.
+  ai_stack_net:
+    driver: bridge
+  # Agents <-> squid only. internal: this net alone gives no internet.
+  agent_egress_net:
+    internal: true
+  # Public twin: members are ONLY hermes-social + llama-scheduler.
+  social_net:
+    driver: bridge
+  # Vertical workers: worker(s), llama-scheduler, agentmemory, orchestrator.
+  # Everything else on ai_stack_net is unreachable from a worker container.
+  worker_net:
+    driver: bridge

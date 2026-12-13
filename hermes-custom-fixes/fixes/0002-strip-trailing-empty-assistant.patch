@@ -1,0 +1,23 @@
+--- api_server_openai_routes.v0.23.4.orig.py	2026-11-24 07:08:09.000000000 +0000
++++ api_server_openai_routes.v0.23.4.patched.py	2026-11-28 13:55:50.637447266 +0000
+@@ -886,6 +886,20 @@
+         system_prompt, conversation_messages, messages_err = _parse_chat_messages(messages)
+         if messages_err is not None:
+             return messages_err
++        # [ai-stack custom fix 0002] Open WebUI >=0.13.1 native function-calling appends
++        # hidden tool-result turns (memories/skills/knowledge) after the real user turn
++        # (open-webui#34047). _parse_chat_messages drops the tool rows but keeps their
++        # empty assistant stubs; taking [-1] then reads an empty assistant as "the user
++        # message" and every resumed OWUI chat dies with 400 "No user message found in
++        # messages". Strip trailing payload-less assistant turns before validation
++        # (upstream workaround documented in NousResearch/hermes-agent#154758).
++        while (
++            conversation_messages
++            and conversation_messages[-1].get("role") == "assistant"
++            and not _content_has_visible_payload(conversation_messages[-1].get("content", ""))
++        ):
++            conversation_messages.pop()
++        # [/ai-stack custom fix 0002]
+         user_message: Any = (conversation_messages[-1].get("content", "") if conversation_messages else "")
+         history = conversation_messages[:-1]
+         if not _content_has_visible_payload(user_message):
